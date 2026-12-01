@@ -1,6 +1,7 @@
 
 import os
 import uuid
+import pytest
 from playwright.sync_api import Page, expect
 from conftest import app_url
 
@@ -30,6 +31,7 @@ def fill_login(page: Page, email: str, password: str):
 
 
 # CT-AUTH-005: Login with valid credentials
+@pytest.mark.critical
 def test_validLogincredentials(page: Page):
     account = get_credentials()
 
@@ -60,6 +62,7 @@ def test_InvalidPassword(page: Page):
 
 
 # CT-AUTH-007: Login with unregistered account
+@pytest.mark.critical
 def test_UnregistedAccount(page: Page):
     account = get_credentials()
     username = uuid.uuid4().hex[:12]
@@ -78,6 +81,7 @@ def test_UnregistedAccount(page: Page):
 
 
 # CT-AUTH-008: Login with empty credentials
+@pytest.mark.noncritical
 def test_emptycredentials(page: Page):
     open_login(page)
 

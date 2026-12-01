@@ -3,6 +3,7 @@ from playwright.sync_api import Page, expect
 from conftest import app_url
 import uuid
 import os
+import pytest
 
 
 BASE_URL = app_url()
@@ -70,6 +71,7 @@ def expect_registration_rejected(page: Page):
 
 
 # CT-AUTH-001: Register using valid user information
+@pytest.mark.critical
 def test_validregistration(page: Page):
     open_registration(page)
 
