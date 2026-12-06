@@ -41,16 +41,29 @@ pipeline {
             }
         }
         stage('Verify AWS Connectivity') {
-            when {
-                expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
-            }
-            steps {
-                bat '''
-                    aws --version || exit /b 1
-                    aws sts get-caller-identity || exit /b 1
-                '''
-            }
+    when {
+        expression {
+            params.DEPLOY_TO_PRODUCTION &&
+            env.CHECKED_OUT_BRANCH == 'origin/main'
         }
+    }
+
+    steps {
+        withCredentials([
+            usernamePassword(
+                credentialsId: 'campustrade-aws-credentials',
+                usernameVariable: 'AWS_ACCESS_KEY_ID',
+                passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+            )
+        ]) {
+            bat '''
+                @echo off
+                aws --version || exit /b 1
+                aws sts get-caller-identity || exit /b 1
+            '''
+        }
+    }
+}
 
         stage('Prepare QA Environment') {
             steps {
