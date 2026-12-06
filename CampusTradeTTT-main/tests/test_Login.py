@@ -16,7 +16,7 @@ def get_credentials():
 
 
 def open_login(page: Page):
-    page.goto(BASE_URL)
+    page.goto(BASE_URL, wait_until="domcontentloaded")
     page.get_by_role("link", name="Login").click()
 
     expect(
