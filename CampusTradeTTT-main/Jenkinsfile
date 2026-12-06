@@ -279,7 +279,7 @@ pipeline {
                         error('Expected a numeric launch template version')
                     }
 
-                    def bootstrap = readFile('infrastructure/bootstrap.sh')
+                    def bootstrap = readFile('CampusTradeTTT-main/infrastructure/bootstrap.sh')
 
                     if (!bootstrap.contains('__IMAGE_TAG__')) {
                         error('Image tag placeholder is missing')
