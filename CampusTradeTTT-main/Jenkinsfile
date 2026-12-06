@@ -234,10 +234,16 @@ pipeline {
             steps {
                 dir('CampusTradeTTT-main') {
                     script {
-                        env.IMAGE_TAG = bat(
-                        script: '@git rev-parse HEAD',
-                        returnStdout: true
+                        def commitSha = bat(
+                            script: '@git rev-parse HEAD',
+                            returnStdout: true
                         ).trim()
+
+                        if (!(commitSha ==~ /[0-9a-f]{40}/) || !(env.BUILD_NUMBER ==~ /[0-9]+/)) {
+                            error('Invalid Git commit SHA or Jenkins build number')
+                        }
+                        env.IMAGE_TAG = "${commitSha}-${env.BUILD_NUMBER}"
+                        echo "Production image tag: ${env.IMAGE_TAG}"
 
                         bat '''
                             docker build --platform linux/amd64 -t campustrade:%IMAGE_TAG% . || exit /b 1
@@ -252,8 +258,8 @@ pipeline {
             }
             steps {
                 script {
-                    if (!(env.IMAGE_TAG ==~ /[0-9a-f]{40}/)) {
-                        error('Invalid Git image tag')
+                    if (!(env.IMAGE_TAG ==~ /[0-9a-f]{40}-[0-9]+/)) {
+                        error('Invalid production image tag')
                     }
                     def bootstrap = readFile('CampusTradeTTT-main/infrastructure/bootstrap.sh')
                     if (!bootstrap.contains('__IMAGE_TAG__')) {
