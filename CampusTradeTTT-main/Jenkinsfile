@@ -11,11 +11,13 @@ pipeline {
         defaultValue: false,
         description: 'Enable production deployment to AWS'
         )
+        booleanParam(name: 'VERIFY_AWS', defaultValue: false, description: 'Verify AWS identity without deploying')
     }
 
     environment {
         BASE_URL ='http://localhost:8082'
         AWS_REGION = 'us-east-2'
+        AWS_PAGER = ''
         ECR_REPOSITORY = 'campustrade'
         ASG_NAME = 'campustrade-ASS'
         LAUNCH_TEMPLATE_ID = 'lt-0f2a14d0a4d1b68d4'
@@ -41,29 +43,31 @@ pipeline {
             }
         }
         stage('Verify AWS Connectivity') {
-    when {
-        expression {
-            params.DEPLOY_TO_PRODUCTION &&
-            env.CHECKED_OUT_BRANCH == 'origin/main'
+            when {
+                expression { params.VERIFY_AWS || params.DEPLOY_TO_PRODUCTION }
+            }
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'campustrade-aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    bat '@aws --version'
+                    script {
+                        def identity = bat(
+                            script: '@aws sts get-caller-identity --query Arn --output text',
+                            returnStdout: true
+                        ).trim()
+                        if (identity != 'arn:aws:iam::428156589494:user/campustrade-jenkins') {
+                            error('Unexpected AWS identity. Deployment blocked.')
+                        }
+                        echo "AWS identity verified: ${identity}"
+                    }
+                }
+            }
         }
-    }
-
-    steps {
-        withCredentials([
-            usernamePassword(
-                credentialsId: 'campustrade-aws-credentials',
-                usernameVariable: 'AWS_ACCESS_KEY_ID',
-                passwordVariable: 'AWS_SECRET_ACCESS_KEY'
-            )
-        ]) {
-            bat '''
-                @echo off
-                aws --version || exit /b 1
-                aws sts get-caller-identity || exit /b 1
-            '''
-        }
-    }
-}
 
         stage('Prepare QA Environment') {
             steps {
@@ -199,7 +203,7 @@ pipeline {
             steps {
                 script {
                     if (currentBuild.currentResult == 'SUCCESS') {
-                        echo 'Quality gate passed. Deployment approved.'
+                        echo 'Quality gate passed for selected tests.'
                     } else if (currentBuild.currentResult == 'UNSTABLE') {
                         echo 'Quality gate passed with warnings.'
                     } else {
@@ -224,6 +228,9 @@ pipeline {
             }
         }
         stage('Build Production Docker Image') {
+            when {
+                expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
+            }
             steps {
                 dir('CampusTradeTTT-main') {
                     script {
@@ -239,28 +246,60 @@ pipeline {
                 }
             }
         }
-        stage('Publish Image to Amazon ECR') {
+        stage('Validate Deployment Inputs') {
             when {
                 expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
             }
             steps {
                 script {
-                    env.AWS_ACCOUNT_ID = bat(
-                    script: '@aws sts get-caller-identity --query Account --output text',
-                    returnStdout: true
-                    ).trim()
+                    if (!(env.IMAGE_TAG ==~ /[0-9a-f]{40}/)) {
+                        error('Invalid Git image tag')
+                    }
+                    def bootstrap = readFile('CampusTradeTTT-main/infrastructure/bootstrap.sh')
+                    if (!bootstrap.contains('__IMAGE_TAG__')) {
+                        error('Image tag placeholder is missing')
+                    }
+                }
+            }
+        }
+        stage('Publish Image to Amazon ECR') {
+            when {
+                expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
+            }
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'campustrade-aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    script {
+                        env.AWS_ACCOUNT_ID = bat(
+                        script: '@aws sts get-caller-identity --query Account --output text',
+                        returnStdout: true
+                        ).trim()
 
-                    env.ECR_REGISTRY = "${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com"
+                        if (env.AWS_ACCOUNT_ID != '428156589494') {
+                            error('Unexpected AWS account')
+                        }
 
-                    env.IMAGE_URI = "${env.ECR_REGISTRY}/${env.ECR_REPOSITORY}:${env.IMAGE_TAG}"
+                        env.ECR_REGISTRY = "${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com"
 
-                    bat '''
-                        aws ecr get-login-password --region %AWS_REGION% | docker login --username AWS --password-stdin %ECR_REGISTRY% || exit /b 1
+                        env.IMAGE_URI = "${env.ECR_REGISTRY}/${env.ECR_REPOSITORY}:${env.IMAGE_TAG}"
 
-                        docker tag campustrade:%IMAGE_TAG% %IMAGE_URI% || exit /b 1
+                        try {
+                            bat '''
+                                aws ecr get-login-password --region %AWS_REGION% | docker login --username AWS --password-stdin %ECR_REGISTRY% || exit /b 1
 
-                        docker push %IMAGE_URI% || exit /b 1
-                    '''
+                                docker tag campustrade:%IMAGE_TAG% %IMAGE_URI% || exit /b 1
+
+                                docker push %IMAGE_URI% || exit /b 1
+                            '''
+                        } finally {
+                            bat(script: '@docker logout %ECR_REGISTRY%', returnStatus: true)
+                        }
+                    }
                 }
             }
         }
@@ -269,47 +308,55 @@ pipeline {
                 expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
             }
             steps {
-                script {
-                    env.PREVIOUS_LT_VERSION = bat(
-                    script: '@aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names %ASG_NAME% --region %AWS_REGION% --query "AutoScalingGroups[0].LaunchTemplate.Version" --output text',
-                    returnStdout: true
-                    ).trim()
-
-                    if (!(env.PREVIOUS_LT_VERSION ==~ /[0-9]+/)) {
-                        error('Expected a numeric launch template version')
-                    }
-
-                    def bootstrap = readFile('CampusTradeTTT-main/infrastructure/bootstrap.sh')
-
-                    if (!bootstrap.contains('__IMAGE_TAG__')) {
-                        error('Image tag placeholder is missing')
-                    }
-
-                    bootstrap = bootstrap.replace('__IMAGE_TAG__', env.IMAGE_TAG)
-                    bootstrap = bootstrap.replace('\r\n', '\n')
-
-                    def encoded = bootstrap.getBytes('UTF-8')
-                    .encodeBase64()
-                    .toString()
-
-                    writeFile(
-                    file: 'launch-template-data.json',
-                    text: groovy.json.JsonOutput.toJson([
-                    UserData: encoded
-                    ])
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'campustrade-aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
                     )
+                ]) {
+                    script {
+                        env.PREVIOUS_LT_VERSION = bat(
+                        script: '@aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names %ASG_NAME% --region %AWS_REGION% --query "AutoScalingGroups[0].LaunchTemplate.Version" --output text',
+                        returnStdout: true
+                        ).trim()
 
-                    env.NEW_LT_VERSION = bat(
-                    script: '@aws ec2 create-launch-template-version --launch-template-id %LAUNCH_TEMPLATE_ID% --source-version %PREVIOUS_LT_VERSION% --launch-template-data file://launch-template-data.json --region %AWS_REGION% --query "LaunchTemplateVersion.VersionNumber" --output text',
-                    returnStdout: true
-                    ).trim()
+                        if (!(env.PREVIOUS_LT_VERSION ==~ /[0-9]+/)) {
+                            error('Expected a numeric launch template version')
+                        }
 
-                    if (!(env.NEW_LT_VERSION ==~ /[0-9]+/)) {
-                        error('Invalid new launch template version')
+                        def bootstrap = readFile('CampusTradeTTT-main/infrastructure/bootstrap.sh')
+
+                        if (!bootstrap.contains('__IMAGE_TAG__')) {
+                            error('Image tag placeholder is missing')
+                        }
+
+                        bootstrap = bootstrap.replace('__IMAGE_TAG__', env.IMAGE_TAG)
+                        bootstrap = bootstrap.replace('\r\n', '\n')
+
+                        def encoded = bootstrap.getBytes('UTF-8')
+                        .encodeBase64()
+                        .toString()
+
+                        writeFile(
+                        file: 'launch-template-data.json',
+                        text: groovy.json.JsonOutput.toJson([
+                        UserData: encoded
+                        ])
+                        )
+
+                        env.NEW_LT_VERSION = bat(
+                        script: '@aws ec2 create-launch-template-version --launch-template-id %LAUNCH_TEMPLATE_ID% --source-version %PREVIOUS_LT_VERSION% --launch-template-data file://launch-template-data.json --region %AWS_REGION% --query "LaunchTemplateVersion.VersionNumber" --output text',
+                        returnStdout: true
+                        ).trim()
+
+                        if (!(env.NEW_LT_VERSION ==~ /[0-9]+/)) {
+                            error('Invalid new launch template version')
+                        }
+
+                        echo "Previous version: ${env.PREVIOUS_LT_VERSION}"
+                        echo "New version: ${env.NEW_LT_VERSION}"
                     }
-
-                    echo "Previous version: ${env.PREVIOUS_LT_VERSION}"
-                    echo "New version: ${env.NEW_LT_VERSION}"
                 }
             }
         }
@@ -318,32 +365,43 @@ pipeline {
                 expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
             }
             steps {
-                script {
-                    writeFile(
-                    file: 'asg-desired-config.json',
-                    text: groovy.json.JsonOutput.toJson([
-                    LaunchTemplate: [
-                    LaunchTemplateId: env.LAUNCH_TEMPLATE_ID,
-                    Version: env.NEW_LT_VERSION
-                    ]
-                    ])
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'campustrade-aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
                     )
+                ]) {
+                    script {
+                        writeFile(
+                        file: 'asg-desired-config.json',
+                        text: groovy.json.JsonOutput.toJson([
+                        LaunchTemplate: [
+                        LaunchTemplateId: env.LAUNCH_TEMPLATE_ID,
+                        Version: env.NEW_LT_VERSION
+                        ]
+                        ])
+                        )
 
-                    writeFile(
-                    file: 'asg-refresh-preferences.json',
-                    text: groovy.json.JsonOutput.toJson([
-                    MinHealthyPercentage: 100,
-                    MaxHealthyPercentage: 200,
-                    InstanceWarmup: 120,
-                    AutoRollback: true
-                    ])
-                    )
-                    env.REFRESH_ID = bat(
-                    script: '@aws autoscaling start-instance-refresh --auto-scaling-group-name %ASG_NAME% --region %AWS_REGION% --strategy Rolling --desired-configuration file://asg-desired-config.json --preferences file://asg-refresh-preferences.json --query InstanceRefreshId --output text',
-                    returnStdout: true
-                    ).trim()
+                        writeFile(
+                        file: 'asg-refresh-preferences.json',
+                        text: groovy.json.JsonOutput.toJson([
+                        MinHealthyPercentage: 100,
+                        MaxHealthyPercentage: 200,
+                        InstanceWarmup: 120,
+                        AutoRollback: true
+                        ])
+                        )
+                        env.REFRESH_ID = bat(
+                        script: '@aws autoscaling start-instance-refresh --auto-scaling-group-name %ASG_NAME% --region %AWS_REGION% --strategy Rolling --desired-configuration file://asg-desired-config.json --preferences file://asg-refresh-preferences.json --query InstanceRefreshId --output text',
+                        returnStdout: true
+                        ).trim()
 
-                    echo "Instance refresh initiated: ${env.REFRESH_ID}"
+                        if (!(env.REFRESH_ID ==~ /[0-9a-fA-F-]{36}/)) {
+                            error('Invalid instance refresh ID')
+                        }
+                        echo "Instance refresh initiated: ${env.REFRESH_ID}"
+                    }
                 }
             }
         }
@@ -352,33 +410,41 @@ pipeline {
                 expression { params.DEPLOY_TO_PRODUCTION && env.CHECKED_OUT_BRANCH == 'origin/main' }
             }
             steps {
-                timeout(time: 30, unit: 'MINUTES') {
-                    script {
-                        waitUntil {
-                            def status = bat(
-                            script: '@aws autoscaling describe-instance-refreshes --auto-scaling-group-name %ASG_NAME% --instance-refresh-ids %REFRESH_ID% --region %AWS_REGION% --query "InstanceRefreshes[0].Status" --output text',
-                            returnStdout: true
-                            ).trim()
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'campustrade-aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    timeout(time: 30, unit: 'MINUTES') {
+                        script {
+                            waitUntil {
+                                def status = bat(
+                                script: '@aws autoscaling describe-instance-refreshes --auto-scaling-group-name %ASG_NAME% --instance-refresh-ids %REFRESH_ID% --region %AWS_REGION% --query "InstanceRefreshes[0].Status" --output text',
+                                returnStdout: true
+                                ).trim()
 
-                            echo "Deployment status: ${status}"
+                                echo "Deployment status: ${status}"
 
-                            if (status == 'Successful') {
-                                echo 'ASG deployment completed successfully'
-                                return true
+                                if (status == 'Successful') {
+                                    echo 'ASG deployment completed successfully'
+                                    return true
+                                }
+
+                                if (status in [
+                                'Pending',
+                                'InProgress',
+                                'Baking',
+                                'RollbackInProgress',
+                                'Cancelling'
+                                ]) {
+                                    sleep(time: 30, unit: 'SECONDS')
+                                    return false
+                                }
+
+                                error("Deployment unsuccessful: ${status}")
                             }
-
-                            if (status in [
-                            'Pending',
-                            'InProgress',
-                            'Baking',
-                            'RollbackInProgress',
-                            'Cancelling'
-                            ]) {
-                                sleep(time: 30, unit: 'SECONDS')
-                                return false
-                            }
-
-                            error("Deployment unsuccessful: ${status}")
                         }
                     }
                 }
