@@ -8,7 +8,7 @@ pipeline {
     parameters {
         booleanParam(
         name: 'DEPLOY_TO_PRODUCTION',
-        defaultValue: false,
+        defaultValue: true,
         description: 'Enable production deployment to AWS'
         )
         booleanParam(name: 'VERIFY_AWS', defaultValue: false, description: 'Verify AWS identity without deploying')
